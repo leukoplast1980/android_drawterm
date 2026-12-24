@@ -5,6 +5,7 @@ import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
 import android.os.CancellationSignal
+import android.os.FileObserver
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
@@ -22,6 +23,19 @@ import java.io.FileNotFoundException
  */
 class HomeProvider : DocumentsProvider() {
     private val home by lazy { Storage.home(context!!).canonicalFile }
+    private val authority by lazy { context!!.packageName + ".home" }
+
+    /**
+     * Folders the Files app has listed, watched so that changes made from
+     * Plan 9 show up there too; the least recently listed are dropped.
+     */
+    private val watched = object : LinkedHashMap<String, FileObserver>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, FileObserver>): Boolean {
+            if (size <= MAX_WATCHED) return false
+            eldest.value.stopWatching()
+            return true
+        }
+    }
 
     override fun onCreate() = true
 
@@ -42,7 +56,10 @@ class HomeProvider : DocumentsProvider() {
 
     override fun queryChildDocuments(parentId: String, projection: Array<out String>?, sortOrder: String?): Cursor =
         MatrixCursor(projection ?: DOCUMENT_COLUMNS).apply {
-            file(parentId).listFiles()?.forEach { addFile(it) }
+            val dir = file(parentId)
+            dir.listFiles()?.forEach { addFile(it) }
+            setNotificationUri(context!!.contentResolver, DocumentsContract.buildChildDocumentsUri(authority, docId(dir)))
+            watch(dir)
         }
 
     override fun openDocument(documentId: String, mode: String, signal: CancellationSignal?): ParcelFileDescriptor =
@@ -57,6 +74,7 @@ class HomeProvider : DocumentsProvider() {
         while (f.exists()) f = File(parent, "$base (${n++})$ext")
         val ok = if (mimeType == Document.MIME_TYPE_DIR) f.mkdir() else f.createNewFile()
         if (!ok) throw FileNotFoundException("cannot create $displayName")
+        childrenChanged(parent)
         return docId(f)
     }
 
@@ -64,11 +82,14 @@ class HomeProvider : DocumentsProvider() {
         val f = file(documentId)
         val to = child(f.parentFile!!, displayName)
         if (!f.renameTo(to)) throw FileNotFoundException("cannot rename to $displayName")
+        childrenChanged(to.parentFile!!)
         return docId(to)
     }
 
     override fun deleteDocument(documentId: String) {
-        if (!file(documentId).deleteRecursively()) throw FileNotFoundException("cannot delete $documentId")
+        val f = file(documentId)
+        if (!f.deleteRecursively()) throw FileNotFoundException("cannot delete $documentId")
+        f.parentFile?.let(::childrenChanged)
     }
 
     override fun isChildDocument(parentId: String, documentId: String): Boolean =
@@ -77,6 +98,24 @@ class HomeProvider : DocumentsProvider() {
     override fun getDocumentType(documentId: String): String = mimeType(file(documentId))
 
     private fun docId(f: File) = ROOT + ":" + f.toRelativeString(home)
+
+    /** Tell whoever lists [dir] (the Files app) to list it again. */
+    private fun childrenChanged(dir: File) {
+        if (dir != home && !dir.path.startsWith(home.path + File.separator)) return
+        context?.contentResolver?.notifyChange(DocumentsContract.buildChildDocumentsUri(authority, docId(dir)), null)
+    }
+
+    private fun watch(dir: File) {
+        synchronized(watched) {
+            if (watched[dir.path] != null) return
+            @Suppress("DEPRECATION") // FileObserver(File, Int) is API 29+
+            val o = object : FileObserver(dir.path, CHANGES) {
+                override fun onEvent(event: Int, path: String?) = childrenChanged(dir)
+            }
+            o.startWatching()
+            watched[dir.path] = o
+        }
+    }
 
     /** The file for a document id, refusing anything outside home. */
     private fun file(documentId: String): File {
@@ -113,6 +152,9 @@ class HomeProvider : DocumentsProvider() {
 
     companion object {
         private const val ROOT = "home"
+        private const val MAX_WATCHED = 8
+        private const val CHANGES = FileObserver.CREATE or FileObserver.DELETE or FileObserver.MOVED_FROM or
+            FileObserver.MOVED_TO or FileObserver.CLOSE_WRITE
 
         /** This folder for a Files app to open; the authority is the one in the manifest. */
         fun rootUri(ctx: Context): Uri = DocumentsContract.buildRootUri("${ctx.packageName}.home", ROOT)
