@@ -1,7 +1,7 @@
 # drawterm for Android
 
 Connect to Plan 9 and 9front CPU servers from an Android phone, tablet or
-Chromebook. This is [9front's drawterm](https://github.com/9front/drawterm),
+Chromebook. This is [9front's drawterm](https://git.9front.org/plan9front/drawterm),
 unmodified, with a new Android front end. It continues the earlier Android
 port by echoline ([echoline/drawterm-android](https://github.com/echoline/drawterm-android)),
 whose code upstream merged in 2021 and has not changed since.
@@ -183,7 +183,7 @@ the build checks it. By hand:
 
 The native build reads its source lists from upstream's Makefiles, so files
 added or removed upstream need no changes here. The Android port hooks into
-three upstream functions (`exit`, `readcons`, `so_connect`, see
+four upstream functions (`exit`, `readcons`, `so_connect`, `sysbind`, see
 `app/src/main/cpp/hooks.c`); if upstream renames one, the link fails loudly
 instead of the hook silently disappearing.
 
