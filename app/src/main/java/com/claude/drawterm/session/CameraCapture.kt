@@ -25,6 +25,7 @@ import android.view.Surface
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -64,6 +65,12 @@ object CameraCapture {
         val done = CountDownLatch(1)
         val device = AtomicReference<CameraDevice?>(null)
         val session = AtomicReference<CameraCaptureSession?>(null)
+        // gave up waiting for the camera to open: whatever opens later is closed
+        val abandoned = AtomicBoolean(false)
+        fun closeLate(d: CameraDevice) {
+            d.close()
+            thread.quitSafely()
+        }
         val reader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 2)
         val texture = SurfaceTexture(false).apply {
             setDefaultBufferSize(previewSize.width, previewSize.height)
@@ -81,11 +88,13 @@ object CameraCapture {
             val opened = CountDownLatch(1)
             cm.openCamera(id, object : CameraDevice.StateCallback() {
                 override fun onOpened(d: CameraDevice) {
+                    if (abandoned.get()) return closeLate(d)
                     device.set(d)
                     opened.countDown()
                 }
 
                 override fun onDisconnected(d: CameraDevice) {
+                    if (abandoned.get()) return closeLate(d)
                     d.close()
                     opened.countDown()
                     done.countDown()
@@ -93,12 +102,18 @@ object CameraCapture {
 
                 override fun onError(d: CameraDevice, error: Int) {
                     Log.w(TAG, "camera $id error $error")
+                    if (abandoned.get()) return closeLate(d)
                     d.close()
                     opened.countDown()
                     done.countDown()
                 }
             }, handler)
-            if (!opened.await(5, TimeUnit.SECONDS)) return null
+            if (!opened.await(5, TimeUnit.SECONDS)) {
+                // keep the thread until the camera answers, so it can be closed then
+                abandoned.set(true)
+                handler.postDelayed({ thread.quitSafely() }, 30_000)
+                return null
+            }
             val dev = device.get() ?: return null
 
             val orientation = jpegOrientation(chars, displayRotation)
@@ -141,7 +156,7 @@ object CameraCapture {
             runCatching { reader.close() }
             preview.release()
             texture.release()
-            thread.quitSafely()
+            if (!abandoned.get()) thread.quitSafely()
         }
     }
 
