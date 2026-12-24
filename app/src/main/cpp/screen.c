@@ -1,9 +1,13 @@
 /*
  * drawterm's screen, cursor and clipboard on Android.
  *
- * drawterm calls flushmemscreen with drawlock held. The UI thread can't take
- * drawlock (qlock needs a drawterm proc), so it hands resize and redraw
- * requests to androidproc.
+ * drawterm calls flushmemscreen with drawlock held. It only records what
+ * changed; androidproc copies that to the window, at most once per window
+ * buffer, so drawing never waits for the display. The UI thread can't
+ * take drawlock (qlock needs a drawterm proc), so it hands resize and
+ * redraw requests to androidproc too.
+ *
+ * Lock order: winlk, then drawlock; reqlk is taken alone.
  */
 #include <android/native_window.h>
 #include <android/log.h>
@@ -27,16 +31,17 @@ int	dt_main(int, char**);
 
 Memimage *gscreen;
 
-/* the window; flushes hold winlk while drawing */
+/* the window; androidproc holds winlk while drawing into it */
 static pthread_mutex_t winlk = PTHREAD_MUTEX_INITIALIZER;
 static ANativeWindow *win;
 static int winscale = 1;
 
-/* requests for androidproc */
+/* work for androidproc */
 static pthread_mutex_t reqlk = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t reqcv = PTHREAD_COND_INITIALIZER;
 static int wantw = 640, wanth = 480;
 static int reqresize, reqredraw;
+static Rectangle dirty;	/* changed since the last copy; empty when Dx is 0 */
 static int screenup;
 
 static void
@@ -49,70 +54,39 @@ request(int resize, int redraw)
 	pthread_mutex_unlock(&reqlk);
 }
 
-static void
-androidproc(void *v)
+static u32int
+rgbx(u32int p)
 {
-	int resize, redraw, w, h;
-
-	USED(v);
-	for(;;){
-		pthread_mutex_lock(&reqlk);
-		while(!reqresize && !reqredraw)
-			pthread_cond_wait(&reqcv, &reqlk);
-		resize = reqresize;
-		redraw = reqredraw;
-		w = wantw;
-		h = wanth;
-		reqresize = reqredraw = 0;
-		pthread_mutex_unlock(&reqlk);
-
-		if(resize)
-			screenresize(Rect(0, 0, w, h));
-		if(redraw){
-			qlock(&drawlock);
-			if(gscreen != nil)
-				flushmemscreen(gscreen->r);
-			qunlock(&drawlock);
-		}
-	}
+	/* XRGB32 is B,G,R,X in memory; the window wants R,G,B,X */
+	return 0xFF000000 | (p&0xFF)<<16 | (p&0xFF00) | (p>>16 & 0xFF);
 }
 
 /*
- * Copy r of gscreen (XRGB32) to the window (RGBX), scaled by a whole
- * factor so pixels stay sharp. Called with winlk held, win != nil.
+ * Copy gscreen into the locked window buffer's d, scaled by a whole factor
+ * so pixels stay sharp. Called with winlk and drawlock held.
  */
 static void
-blit(Rectangle r)
+blit(ANativeWindow_Buffer *b, ARect *d)
 {
-	ANativeWindow_Buffer b;
-	ARect d;
-	int s, x, y, sx, sy, sw, sh, top, bot, left, right;
-	u32int *dst, *src, p;
+	int s, x, y, sx, sy, sw, sh, top, bot, left, right, xe, n;
+	u32int *restrict dst, *restrict src, p;
 
 	s = winscale;
-	if(!rectclip(&r, gscreen->r))
-		return;
-	d.left = r.min.x*s;
-	d.top = r.min.y*s;
-	d.right = r.max.x*s;
-	d.bottom = r.max.y*s;
-	if(ANativeWindow_lock(win, &b, &d) != 0)
-		return;
-
-	/* the dirty region may come back larger, e.g. for a fresh buffer */
-	left = d.left < 0 ? 0 : d.left;
-	top = d.top < 0 ? 0 : d.top;
-	right = d.right > b.width ? b.width : d.right;
-	bot = d.bottom > b.height ? b.height : d.bottom;
 	sw = Dx(gscreen->r);
 	sh = Dy(gscreen->r);
-	if(left >= right || top >= bot){
-		ANativeWindow_unlockAndPost(win);
+	left = d->left < 0 ? 0 : d->left;
+	top = d->top < 0 ? 0 : d->top;
+	right = d->right > b->width ? b->width : d->right;
+	bot = d->bottom > b->height ? b->height : d->bottom;
+	if(left >= right || top >= bot)
 		return;
-	}
+	/* window pixels to the right of the screen image */
+	xe = sw*s < right ? sw*s : right;
+	if(xe < left)
+		xe = left;
 
 	for(y = top; y < bot; y++){
-		dst = (u32int*)b.bits + (uintptr)y*b.stride;
+		dst = (u32int*)b->bits + (uintptr)y*b->stride;
 		sy = y/s;
 		if(sy >= sh){
 			for(x = left; x < right; x++)
@@ -121,32 +95,99 @@ blit(Rectangle r)
 		}
 		/* rows sampling the same source row repeat the previous one */
 		if(y > top && (y-1)/s == sy){
-			memmove(dst+left, (u32int*)b.bits + (uintptr)(y-1)*b.stride + left, (right-left)*4);
+			memmove(dst+left, dst-b->stride+left, (right-left)*4);
 			continue;
 		}
 		src = (u32int*)byteaddr(gscreen, Pt(gscreen->r.min.x, gscreen->r.min.y+sy));
-		for(x = left; x < right; x++){
-			sx = x/s;
-			if(sx >= sw){
-				dst[x] = 0xFF000000;
-				continue;
+		if(s == 1){
+			/* no branches, so the compiler can do several pixels at once */
+			for(x = left; x < xe; x++)
+				dst[x] = rgbx(src[x]);
+		}else{
+			/* convert each source pixel once, then repeat it */
+			for(x = left, sx = left/s; x < xe; sx++){
+				p = rgbx(src[sx]);
+				n = (sx+1)*s;
+				if(n > xe)
+					n = xe;
+				while(x < n)
+					dst[x++] = p;
 			}
-			p = src[sx];
-			dst[x] = 0xFF000000 | (p&0xFF)<<16 | (p&0xFF00) | (p>>16 & 0xFF);
+		}
+		for(x = xe; x < right; x++)
+			dst[x] = 0xFF000000;
+	}
+}
+
+/* Copy r of the screen to the window. Called with winlk held, win != nil. */
+static void
+present(Rectangle r)
+{
+	ANativeWindow_Buffer b;
+	ARect d;
+	int s;
+
+	s = winscale;
+	if(!rectclip(&r, Rect(0, 0, (ANativeWindow_getWidth(win)+s-1)/s, (ANativeWindow_getHeight(win)+s-1)/s)))
+		return;
+	d.left = r.min.x*s;
+	d.top = r.min.y*s;
+	d.right = r.max.x*s;
+	d.bottom = r.max.y*s;
+	/* waits for a free buffer, without holding up drawing */
+	if(ANativeWindow_lock(win, &b, &d) != 0)
+		return;
+	qlock(&drawlock);
+	if(gscreen != nil)
+		blit(&b, &d);	/* d may have grown, e.g. for a fresh buffer */
+	qunlock(&drawlock);
+	ANativeWindow_unlockAndPost(win);
+}
+
+static void
+androidproc(void *v)
+{
+	int resize, w, h;
+	Rectangle r;
+
+	USED(v);
+	for(;;){
+		pthread_mutex_lock(&reqlk);
+		while(!reqresize && !reqredraw && Dx(dirty) == 0)
+			pthread_cond_wait(&reqcv, &reqlk);
+		resize = reqresize;
+		if(reqredraw)
+			dirty = Rect(0, 0, 1<<20, 1<<20);
+		r = dirty;
+		w = wantw;
+		h = wanth;
+		reqresize = reqredraw = 0;
+		dirty = ZR;
+		pthread_mutex_unlock(&reqlk);
+
+		if(resize)
+			screenresize(Rect(0, 0, w, h));	/* redraws, which flushes */
+		if(Dx(r) > 0){
+			pthread_mutex_lock(&winlk);
+			if(win != nil)
+				present(r);
+			pthread_mutex_unlock(&winlk);
 		}
 	}
-	ANativeWindow_unlockAndPost(win);
 }
 
 void
 flushmemscreen(Rectangle r)
 {
-	if(gscreen == nil)
+	if(gscreen == nil || !rectclip(&r, gscreen->r))
 		return;
-	pthread_mutex_lock(&winlk);
-	if(win != nil)
-		blit(r);
-	pthread_mutex_unlock(&winlk);
+	pthread_mutex_lock(&reqlk);
+	if(Dx(dirty) == 0)
+		dirty = r;
+	else
+		combinerect(&dirty, r);
+	pthread_cond_signal(&reqcv);
+	pthread_mutex_unlock(&reqlk);
 }
 
 void
