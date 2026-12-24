@@ -34,8 +34,10 @@ class ProfileStore(context: Context) {
     fun delete(id: String) = edit { list -> list.removeAll { it.id == id } }
 
     private fun edit(change: (MutableList<Profile>) -> Unit) = synchronized(JsonFile.lock) {
-        val list = load().toMutableList()
-        change(list)
-        file.write(JSONArray(list.map { it.toJson() }).toString(1))
+        file.exclusive {
+            val list = load().toMutableList()
+            change(list)
+            file.write(JSONArray(list.map { it.toJson() }).toString(1))
+        }
     }
 }
