@@ -5,6 +5,8 @@
  *	accel		read "x y z" acceleration, m/s²
  *	compass		read "x y z" magnetic field, µT
  *	notification	write to post an Android notification
+ *
+ * A sensor file reads as one fresh line per open, or per read at offset 0.
  */
 #include <android/sensor.h>
 #include <android/looper.h>
@@ -42,6 +44,7 @@ struct Picture
 
 static int ncameras;
 static ASensorManager *sensormgr;
+static QLock sensorlk;	/* sensor reads, and their lines in c->aux */
 
 static void
 androidinit(void)
@@ -142,22 +145,27 @@ androidopen(Chan *c, int omode)
 static void
 androidclose(Chan *c)
 {
-	if(QTYPE(c->qid.path) == Qcam && (c->flag & COPEN)){
-		free(c->aux);
-		c->aux = nil;
+	switch(QTYPE(c->qid.path)){
+	case Qcam:
+	case Qaccel:
+	case Qcompass:
+		if(c->flag & COPEN){
+			free(c->aux);
+			c->aux = nil;
+		}
 	}
 }
 
-/* one fresh event from a sensor */
-static long
-sensorread(int type, char *a, long n)
+/* one fresh event from a sensor, as a malloc'd line */
+static char*
+sensorsample(int type)
 {
 	const ASensor *sensor;
 	ASensorEventQueue *q;
 	ASensorEvent ev;
 	ALooper *looper;
 	int got, waited;
-	char buf[128];
+	char buf[128], *s;
 
 	if(sensormgr == nil)
 		error("no sensor manager");
@@ -186,7 +194,30 @@ sensorread(int type, char *a, long n)
 		error("sensor timed out");
 
 	snprint(buf, sizeof buf, "%11f %11f %11f\n", ev.vector.x, ev.vector.y, ev.vector.z);
-	return readstr(0, a, n, buf);
+	s = strdup(buf);
+	if(s == nil)
+		error(Enomem);
+	return s;
+}
+
+/* a new line at offset 0; later offsets read the rest of it, then EOF */
+static long
+sensorread(Chan *c, int type, char *a, long n, vlong off)
+{
+	qlock(&sensorlk);
+	if(waserror()){
+		qunlock(&sensorlk);
+		nexterror();
+	}
+	if(off == 0){
+		free(c->aux);
+		c->aux = nil;
+		c->aux = sensorsample(type);
+	}
+	n = c->aux != nil ? readstr(off, a, n, c->aux) : 0;
+	poperror();
+	qunlock(&sensorlk);
+	return n;
 }
 
 static long
@@ -206,9 +237,9 @@ androidread(Chan *c, void *a, long n, vlong off)
 		memmove(a, pic->data + off, n);
 		return n;
 	case Qaccel:
-		return sensorread(ASENSOR_TYPE_ACCELEROMETER, a, n);
+		return sensorread(c, ASENSOR_TYPE_ACCELEROMETER, a, n, off);
 	case Qcompass:
-		return sensorread(ASENSOR_TYPE_MAGNETIC_FIELD, a, n);
+		return sensorread(c, ASENSOR_TYPE_MAGNETIC_FIELD, a, n, off);
 	}
 	error(Egreg);
 	return -1;

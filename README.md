@@ -118,6 +118,9 @@ appears under that server, with Reconnect.
 Camera and notification permissions are asked for the first time a Plan 9
 program uses them, never up front.
 
+`accel` and `compass` give one fresh line each time they are opened (or
+read again from the start), so `cat /mnt/term/dev/accel` prints one reading.
+
 Sound is played, not recorded. To use it, run `bind /mnt/term/dev/audio /dev/audio`
 on the server; then `play`, `zuke` and the rest work as on a terminal.
 `/mnt/term/dev/volume` is a software volume (0.4 dB per step) under the
