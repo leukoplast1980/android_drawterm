@@ -19,7 +19,11 @@ object Notifications {
     private const val MESSAGES = "messages"
     private const val ENDED = "ended"
     const val SESSION_ID = 1
-    private val nextId = AtomicInteger(100)
+    // messages take turns in a few slots, newest replacing oldest: Android
+    // stops showing an app's notifications past about 50
+    private const val FIRST_SLOT = 100
+    private const val SLOTS = 20
+    private val posted = AtomicInteger(0)
 
     fun createChannels(ctx: Context) {
         fun channel(id: String, name: Int, desc: Int, importance: Int) =
@@ -86,7 +90,8 @@ object Notifications {
         ) {
             return
         }
-        ctx.getSystemService(NotificationManager::class.java)?.notify(nextId.getAndIncrement(), b.build())
+        val id = FIRST_SLOT + Math.floorMod(posted.getAndIncrement(), SLOTS)
+        ctx.getSystemService(NotificationManager::class.java)?.notify(id, b.build())
     }
 
     private fun sessionIntent(ctx: Context): PendingIntent = PendingIntent.getActivity(
