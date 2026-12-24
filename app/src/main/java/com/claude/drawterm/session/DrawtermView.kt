@@ -320,10 +320,20 @@ class DrawtermView(context: Context, val host: Host) : SurfaceView(context), Sur
             return flush()
         }
 
+        // Backspace and Delete when nothing is being composed; keyboards use either call
         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
             if (!editable.isNullOrEmpty()) return super.deleteSurroundingText(beforeLength, afterLength)
-            repeat(beforeLength) { tapKey(Keymap.KBS) }
-            repeat(afterLength) { tapKey(Keymap.KDEL) }
+            return deleteKeys(beforeLength, afterLength)
+        }
+
+        override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+            if (!editable.isNullOrEmpty()) return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+            return deleteKeys(beforeLength, afterLength)
+        }
+
+        private fun deleteKeys(before: Int, after: Int): Boolean {
+            repeat(before) { tapKey(Keymap.KBS) }
+            repeat(after) { tapKey(Keymap.KDEL) }
             return true
         }
 
